@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Mattilsynet/n8p/pkg/msgcrypto"
 	"github.com/Mattilsynet/n8p/pkg/n8p"
 	"github.com/nats-io/nats.go"
 )
@@ -47,11 +48,41 @@ func run() error {
 		routes = append(routes, route)
 		return nil
 	})
+	cryptoSeedFile := flag.String("crypto-seed-file", os.Getenv("N8P_CRYPTO_SEED_FILE"), "Curve seed (SX...) file with mode 0600; enables message encryption")
+	requireCrypto := flag.Bool("require-crypto", false, "Reject requests that are not encrypted")
+	var trustedClients []string
+	flag.Func("trusted-client", "Trusted client curve public key (X...), repeatable; implies -require-crypto", func(value string) error {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return errors.New("trusted client key must not be empty")
+		}
+		trustedClients = append(trustedClients, value)
+		return nil
+	})
 	flag.Parse()
 	if flag.NArg() != 0 {
 		return errors.New("unexpected positional arguments")
 	}
-	proxy, err := n8p.New(routes, *timeout, routeOpts...)
+	if *cryptoSeedFile == "" && (*requireCrypto || len(trustedClients) > 0) {
+		return errors.New("-require-crypto and -trusted-client need -crypto-seed-file")
+	}
+	var cryptoOpts []n8p.Option
+	if *cryptoSeedFile != "" {
+		key, err := msgcrypto.FromSeedFile(*cryptoSeedFile)
+		if err != nil {
+			return fmt.Errorf("load crypto seed: %w", err)
+		}
+		defer key.Wipe()
+		cryptoOpts = append(cryptoOpts, n8p.WithCryptoKey(key))
+		slog.Info("message encryption enabled", "public_key", key.PublicKey())
+	}
+	if *requireCrypto {
+		cryptoOpts = append(cryptoOpts, n8p.WithRequireEncryption())
+	}
+	if len(trustedClients) > 0 {
+		cryptoOpts = append(cryptoOpts, n8p.WithTrustedClients(trustedClients...))
+	}
+	proxy, err := n8p.New(routes, *timeout, append(routeOpts, cryptoOpts...)...)
 	if err != nil {
 		return err
 	}
@@ -90,7 +121,9 @@ func run() error {
 	if err := nc.FlushTimeout(5 * time.Second); err != nil {
 		return fmt.Errorf("flush NATS subscriptions: %w", err)
 	}
-	slog.Info("n8pd listening", "routes", len(routes), "queue_group", n8p.QueueGroup)
+	slog.Info("n8pd listening", "routes", len(routes), "queue_group", n8p.QueueGroup,
+		"encryption", *cryptoSeedFile != "", "require_crypto", *requireCrypto || len(trustedClients) > 0,
+		"trusted_clients", len(trustedClients))
 
 	select {
 	case <-closed:

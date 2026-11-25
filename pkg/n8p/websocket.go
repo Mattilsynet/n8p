@@ -45,7 +45,7 @@ func (p *Proxy) serveWebSocket(nc *nats.Conn, route binding, msg *nats.Msg) {
 			headers.Set(ErrorHeader, "websocket_handshake_failed")
 			reply(nc, inbox, resp.StatusCode, headers, nil)
 		} else {
-			replyUpstreamError(nc, inbox, err)
+			replyUpstreamError(nc, inbox, err, nil)
 		}
 		return
 	}

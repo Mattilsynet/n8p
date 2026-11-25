@@ -48,6 +48,7 @@ type Proxy struct {
 	httpMu      sync.Mutex
 	httpPools   []*httpWorkerPool
 	httpStopped bool
+	crypto      *cryptoConfig
 }
 
 // New validates all routes before the proxy is allowed to subscribe.
@@ -75,6 +76,9 @@ func New(routes []Route, timeout time.Duration, opts ...Option) (*Proxy, error) 
 		if err := opt(p); err != nil {
 			return nil, err
 		}
+	}
+	if err := p.validateCrypto(); err != nil {
+		return nil, err
 	}
 	p.client = &http.Client{
 		Transport: &http.Transport{
@@ -109,7 +113,7 @@ func (p *Proxy) Subscribe(nc *nats.Conn) error {
 		var pool *httpWorkerPool
 		if route.workers > 1 {
 			pool = newHTTPWorkerPool(route.workers, func(job httpJob) {
-				p.serveHTTP(nc, route, job.msg, job.deadline)
+				p.serveHTTP(nc, route, job.msg, job.deadline, job.seal)
 			})
 			pools = append(pools, pool)
 		}
@@ -142,22 +146,53 @@ func (p *Proxy) handle(nc *nats.Conn, route binding, msg *nats.Msg, pool *httpWo
 		return
 	}
 	if strings.EqualFold(route.Method, "ws") {
+		// Sealing WebSocket frames is not part of the unary contract. Refuse
+		// encrypted opens, and refuse plaintext opens when encryption is
+		// mandatory, rather than silently downgrading either way.
+		if p.crypto != nil && (p.crypto.require || msg.Header.Get(CryptoFromHeader) != "") {
+			replyError(nc, msg.Reply, http.StatusBadRequest, "encryption_unsupported_for_streams")
+			return
+		}
 		if !p.sessions.start(func() { p.serveWebSocket(nc, route, msg) }) {
 			replyError(nc, msg.Reply, http.StatusServiceUnavailable, "stream_unavailable")
 		}
 		return
 	}
+	seal, ok := p.openRequest(nc, msg)
+	if !ok {
+		return
+	}
 	deadline := time.Now().Add(p.timeout)
 	if pool != nil {
-		if reason := pool.submit(httpJob{msg: msg, deadline: deadline, size: msg.Size()}); reason != "" {
-			replyError(nc, msg.Reply, http.StatusServiceUnavailable, reason)
+		if reason := pool.submit(httpJob{msg: msg, deadline: deadline, size: msg.Size(), seal: seal}); reason != "" {
+			replyErrorTo(nc, msg.Reply, http.StatusServiceUnavailable, reason, seal)
 		}
 		return
 	}
-	p.serveHTTP(nc, route, msg, deadline)
+	p.serveHTTP(nc, route, msg, deadline, seal)
 }
 
 func reply(nc *nats.Conn, inbox string, code int, headers http.Header, body []byte) bool {
+	return replyTo(nc, inbox, code, headers, body, nil)
+}
+
+// replyTo seals the body when the request was encrypted. The reply inbox was
+// chosen by the caller, and the recipient key is pinned from the request, so a
+// response header can never redirect or weaken the reply.
+func replyTo(nc *nats.Conn, inbox string, code int, headers http.Header, body []byte, seal *sealContext) bool {
+	if headers == nil {
+		headers = make(http.Header)
+	}
+	if seal != nil {
+		sealed, err := seal.key.Seal(body, seal.sender)
+		if err != nil {
+			slog.Error("reply seal failed", "error", err)
+			return false
+		}
+		headers = headers.Clone()
+		headers.Set(CryptoHintHeader, "1")
+		body = sealed
+	}
 	// An empty reply with Status: 503 is reserved for NATS no-responders.
 	headers.Set(StatusHeader, strconv.Itoa(code))
 	err := nc.PublishMsg(&nats.Msg{Subject: inbox, Header: nats.Header(headers), Data: body})
@@ -165,10 +200,19 @@ func reply(nc *nats.Conn, inbox string, code int, headers http.Header, body []by
 		return true
 	}
 	if errors.Is(err, nats.ErrMaxPayload) {
-		// NATS counts encoded headers as well as the response body.
-		err = nc.PublishMsg(&nats.Msg{Subject: inbox, Header: nats.Header{
-			StatusHeader: {"502"}, ErrorHeader: {"response_too_large"},
-		}})
+		// NATS counts encoded headers as well as the response body. Keep the
+		// fallback openable for an encrypted caller, too.
+		fallback := http.Header{StatusHeader: {"502"}, ErrorHeader: {"response_too_large"}}
+		var fallbackBody []byte
+		if seal != nil {
+			fallbackBody, err = seal.key.Seal(nil, seal.sender)
+			if err != nil {
+				slog.Error("sealed error reply failed", "error", err)
+				return false
+			}
+			fallback.Set(CryptoHintHeader, "1")
+		}
+		err = nc.PublishMsg(&nats.Msg{Subject: inbox, Header: nats.Header(fallback), Data: fallbackBody})
 	}
 	if err != nil {
 		slog.Error("reply publish failed", "error", err)
@@ -177,13 +221,17 @@ func reply(nc *nats.Conn, inbox string, code int, headers http.Header, body []by
 }
 
 func replyError(nc *nats.Conn, inbox string, status int, reason string) {
-	reply(nc, inbox, status, http.Header{ErrorHeader: {reason}}, nil)
+	replyErrorTo(nc, inbox, status, reason, nil)
 }
 
-func (p *Proxy) serveHTTP(nc *nats.Conn, route binding, msg *nats.Msg, deadline time.Time) {
+func replyErrorTo(nc *nats.Conn, inbox string, status int, reason string, seal *sealContext) {
+	replyTo(nc, inbox, status, http.Header{ErrorHeader: {reason}}, nil, seal)
+}
+
+func (p *Proxy) serveHTTP(nc *nats.Conn, route binding, msg *nats.Msg, deadline time.Time, seal *sealContext) {
 	remaining := time.Until(deadline)
 	if remaining <= 0 {
-		replyError(nc, msg.Reply, http.StatusGatewayTimeout, "request_expired")
+		replyErrorTo(nc, msg.Reply, http.StatusGatewayTimeout, "request_expired", seal)
 		return
 	}
 	ctx, cancel := context.WithCancelCause(context.Background())
@@ -197,13 +245,13 @@ func (p *Proxy) serveHTTP(nc *nats.Conn, route binding, msg *nats.Msg, deadline 
 	}()
 	req, err := http.NewRequestWithContext(ctx, route.Method, route.URL, bytes.NewReader(msg.Data))
 	if err != nil {
-		replyError(nc, msg.Reply, http.StatusBadGateway, "upstream_failure")
+		replyErrorTo(nc, msg.Reply, http.StatusBadGateway, "upstream_failure", seal)
 		return
 	}
 	req.Header = endToEndHeaders(http.Header(msg.Header))
 	resp, err := p.client.Do(req)
 	if err != nil {
-		replyUpstreamError(nc, msg.Reply, err)
+		replyUpstreamError(nc, msg.Reply, err, seal)
 		return
 	}
 	defer func() {
@@ -215,7 +263,13 @@ func (p *Proxy) serveHTTP(nc *nats.Conn, route binding, msg *nats.Msg, deadline 
 	if resp.StatusCode == http.StatusOK && contentType == "text/event-stream" {
 		// The unary timeout applies to opening the stream, not its lifetime.
 		if !timer.Stop() {
-			replyError(nc, msg.Reply, http.StatusGatewayTimeout, "upstream_timeout")
+			replyErrorTo(nc, msg.Reply, http.StatusGatewayTimeout, "upstream_timeout", seal)
+			return
+		}
+		if seal != nil {
+			// Encrypting an event stream is a separate wire contract. Fail
+			// closed instead of switching the caller to plaintext frames.
+			replyErrorTo(nc, msg.Reply, http.StatusBadGateway, "streaming_not_encrypted", seal)
 			return
 		}
 		streaming = p.sessions.start(func() { p.serveSSE(ctx, cancel, nc, msg.Reply, resp) })
@@ -225,16 +279,16 @@ func (p *Proxy) serveHTTP(nc *nats.Conn, route binding, msg *nats.Msg, deadline 
 		return
 	}
 	if resp.StatusCode == http.StatusSwitchingProtocols {
-		replyError(nc, msg.Reply, http.StatusBadGateway, "unsupported_upgrade")
+		replyErrorTo(nc, msg.Reply, http.StatusBadGateway, "unsupported_upgrade", seal)
 		return
 	}
 	limit := min(nc.MaxPayload(), maxResponseBody)
 	body, err := readHTTPResponseBody(req.Method, resp, limit, p.bodyBuffers)
 	if err != nil {
 		if errors.Is(err, errHTTPResponseTooLarge) {
-			replyError(nc, msg.Reply, http.StatusBadGateway, "response_too_large")
+			replyErrorTo(nc, msg.Reply, http.StatusBadGateway, "response_too_large", seal)
 		} else {
-			replyUpstreamError(nc, msg.Reply, err)
+			replyUpstreamError(nc, msg.Reply, err, seal)
 		}
 		return
 	}
@@ -243,16 +297,16 @@ func (p *Proxy) serveHTTP(nc *nats.Conn, route binding, msg *nats.Msg, deadline 
 		// when buffering on reconnect. Don't recycle the buffer before that.
 		defer p.bodyBuffers.put(body)
 	}
-	reply(nc, msg.Reply, resp.StatusCode, endToEndHeaders(resp.Header), body)
+	replyTo(nc, msg.Reply, resp.StatusCode, endToEndHeaders(resp.Header), body, seal)
 }
 
-func replyUpstreamError(nc *nats.Conn, inbox string, err error) {
+func replyUpstreamError(nc *nats.Conn, inbox string, err error, seal *sealContext) {
 	var timeout net.Error
 	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &timeout) && timeout.Timeout()) {
-		replyError(nc, inbox, http.StatusGatewayTimeout, "upstream_timeout")
+		replyErrorTo(nc, inbox, http.StatusGatewayTimeout, "upstream_timeout", seal)
 		return
 	}
-	replyError(nc, inbox, http.StatusBadGateway, "upstream_failure")
+	replyErrorTo(nc, inbox, http.StatusBadGateway, "upstream_failure", seal)
 }
 
 func endToEndHeaders(src http.Header) http.Header {

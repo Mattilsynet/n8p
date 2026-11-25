@@ -137,8 +137,12 @@ func TestTransportSSEReadAndCancel(t *testing.T) {
 }
 
 func startTransportFixture(t *testing.T, routes ...Route) *nats.Conn {
+	return startTransportFixtureWithOptions(t, 0, nil, routes...)
+}
+
+func startTransportFixtureWithOptions(t *testing.T, maxPayload int32, opts []n8p.Option, routes ...Route) *nats.Conn {
 	t.Helper()
-	ns, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: -1, NoSigs: true})
+	ns, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: -1, NoSigs: true, MaxPayload: maxPayload})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +164,7 @@ func startTransportFixture(t *testing.T, routes ...Route) *nats.Conn {
 	for _, route := range routes {
 		configured = append(configured, n8p.Route{Method: route.Method, URL: route.URL})
 	}
-	proxy, err := n8p.New(configured, time.Second)
+	proxy, err := n8p.New(configured, time.Second, opts...)
 	if err != nil {
 		t.Fatal(err)
 	}

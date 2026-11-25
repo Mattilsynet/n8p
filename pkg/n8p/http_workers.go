@@ -43,6 +43,7 @@ type httpJob struct {
 	msg      *nats.Msg
 	deadline time.Time
 	size     int
+	seal     *sealContext
 }
 
 type httpWorkerPool struct {

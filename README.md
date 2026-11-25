@@ -172,6 +172,76 @@ permission to publish multiple replies to the clients' inbox namespace (e.g.
 `_INBOX.n8p.>`); a single-response `allow_responses` rule is not enough for
 streams. Use separate NATS accounts for independent or untrusted deployments.
 
+## Message encryption
+
+`n8pd` can seal the HTTP body of unary requests and replies end to end. The
+daemon holds a static curve key; callers pin its public key and supply their own
+key in `X-N8p-From`. This keeps request and reply bodies confidential from a
+NATS operator that can read message payloads. Only `Data` is sealed: subjects,
+headers (including `Authorization`), status codes, sizes, and timing remain
+visible. Replay and downgrade protection are not part of this first contract, so
+keep using TLS to the upstream.
+
+This covers unary HTTP only. An encrypted request that would open an SSE stream
+fails with `502 streaming_not_encrypted`; an encrypted WebSocket open fails with
+`400 encryption_unsupported_for_streams`. Do not combine `-require-crypto` with
+streaming routes.
+
+### Daemon
+
+Generate a curve keypair and write the `SX...` seed to a file only `n8pd` can
+read:
+
+```go
+kp, _ := nkeys.CreateCurveKeys()
+seed, _ := kp.Seed()
+_ = os.WriteFile("/run/secrets/n8pd.seed", seed, 0o600)
+pub, _ := kp.PublicKey() // pin this in clients
+```
+
+```sh
+./n8pd -route 'POST https://api.example.com/v1/jobs' \
+       -crypto-seed-file /run/secrets/n8pd.seed \
+       -require-crypto \
+       -trusted-client X...
+```
+
+- `-crypto-seed-file` (or `N8P_CRYPTO_SEED_FILE`) enables encryption. The file
+  must contain an `SX...` seed and must not be group- or world-readable. Every
+  replica in the `n8pd` queue group must use the same seed; the public key is
+  logged at startup.
+- `-require-crypto` rejects unsealed requests with `400 encryption_required`.
+- `-trusted-client` (repeatable) restricts callers to the listed `X...` keys and
+  implies `-require-crypto`. Without it, any caller that seals to the daemon key
+  is accepted, subject to NATS permissions.
+
+Failures are answered without calling the upstream: `encryption_not_configured`
+(502), `invalid_sender_key` (`400`), `untrusted_sender` (`403`), and
+`decrypt_failed` (`400`). A sealed reply carries `X-N8p-Encrypted: 1`; the
+caller must still open it to verify. Sealing adds 44 bytes, so leave that much
+headroom below the NATS maximum payload.
+
+### Go client
+
+```go
+transport, err := n8pclient.NewTransportWithCrypto(nc,
+    n8pclient.CryptoConfig{
+        Key:       callerKey, // msgcrypto.FromSeedFile(...)
+        Recipient: "X...",    // n8pd public key, pinned in configuration
+    },
+    n8pclient.Route{Method: http.MethodPost, URL: "https://api.example.com/v1/jobs"},
+)
+```
+
+The recipient comes from configuration, never from a reply header. SSE routes
+are rejected when encryption is configured. A plaintext reply is accepted only
+when it is an error (`Status-Code` at least 400), so daemon errors such as
+`overloaded` still reach the caller; a plaintext success is refused. Request
+bodies must leave room for the 44-byte seal.
+
+Key discovery is deliberately not used: a hostile NATS operator could answer
+it. Pin the daemon public key out of band, alongside the route list.
+
 ## Go HTTP client
 
 [`n8pclient.Transport`](pkg/n8pclient/transport.go) implements `http.RoundTripper`
