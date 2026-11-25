@@ -275,3 +275,7 @@ for 64 KiB HTTP echoes with explicit `Content-Length` versus chunked replies.
 `BenchmarkHTTPBodyBuffer64KiB` isolates the buffer allocation from network I/O.
 `BenchmarkUnknownHTTPBodyBuffers` compares reuse, fresh allocation, and
 the original bounded `io.ReadAll` path across several body sizes.
+
+## License
+
+[MIT License](LICENSE). Copyright (c) 2026 Lars Erik Thorsplass \<thorsplass@gmail.com\>.
