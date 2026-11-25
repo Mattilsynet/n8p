@@ -1,0 +1,102 @@
+version: '3'
+
+vars:
+  INSTALL_DIR: /usr/local/sbin
+
+tasks:
+  default:
+    desc: Show available tasks
+    cmds:
+      - task --list
+
+  build:
+    desc: Build all binaries
+    deps: [build:n8pd]
+
+  build:n8pd:
+    desc: Build ./n8pd
+    cmds:
+      - go build -o n8pd ./cmd/n8pd
+
+  devinstall:
+    desc: Build and install n8pd (default directory /usr/local/sbin)
+    deps: [build]
+    env:
+      N8PD_INSTALL_DIR: '{{.INSTALL_DIR}}'
+    cmds:
+      - |
+        if [ -z "$N8PD_INSTALL_DIR" ]; then
+          echo 'INSTALL_DIR must not be empty' >&2
+          exit 1
+        fi
+        if [ "$N8PD_INSTALL_DIR" = /usr/local/sbin ] && [ ! -w "$N8PD_INSTALL_DIR" ]; then
+          sudo install -D -m 0755 -- n8pd "$N8PD_INSTALL_DIR/n8pd"
+        else
+          install -D -m 0755 -- n8pd "$N8PD_INSTALL_DIR/n8pd"
+        fi
+
+  clean:
+    desc: Remove the local build (not the installed binary)
+    cmds:
+      - rm -f -- n8pd
+
+  fmt:
+    desc: Format Go files
+    cmds:
+      - go fmt ./...
+
+  fmt-check:
+    desc: Verify Go files are formatted
+    cmds:
+      - |
+        unformatted=$(gofmt -l cmd pkg) || exit 1
+        if [ -n "$unformatted" ]; then
+          printf 'Unformatted Go files:\n%s\n' "$unformatted"
+          exit 1
+        fi
+
+  vet:
+    desc: Run go vet
+    cmds:
+      - go vet ./...
+
+  test:
+    desc: Run unit and integration tests
+    cmds:
+      - go test ./...
+
+  test-race:
+    desc: Run tests with the race detector
+    cmds:
+      - go test -race ./...
+
+  bench:
+    desc: Benchmark the local HTTP, SSE, and WebSocket paths
+    env:
+      N8P_BENCH: '{{.BENCH | default "^Benchmark(HTTP|SSE|WebSocket)$"}}'
+      N8P_BENCH_TIME: '{{.BENCH_TIME | default "1s"}}'
+      N8P_BENCH_COUNT: '{{.BENCH_COUNT | default "1"}}'
+      N8P_BENCH_WIDE: '{{.BENCH_WIDE | default "0"}}'
+    cmds:
+      - go test ./pkg/n8p -run '^$' -bench "$N8P_BENCH" -benchmem -benchtime "$N8P_BENCH_TIME" -count "$N8P_BENCH_COUNT"
+
+  profile:
+    desc: Capture CPU and heap profiles for a benchmark (default HTTP/Unary1KiB)
+    env:
+      N8P_BENCH: '{{.BENCH | default "^BenchmarkHTTP$/^Unary1KiB$"}}'
+      N8P_BENCH_TIME: '{{.BENCH_TIME | default "5s"}}'
+      N8P_BENCH_WIDE: '{{.BENCH_WIDE | default "0"}}'
+      N8P_PROFILE_DIR: '{{.PROFILE_DIR | default "profiles"}}'
+    cmds:
+      - |
+        case "$N8P_PROFILE_DIR" in
+          /*) profile_dir="$N8P_PROFILE_DIR" ;;
+          *) profile_dir="$PWD/$N8P_PROFILE_DIR" ;;
+        esac
+        mkdir -p -m 0700 -- "$profile_dir" || exit 1
+        go test ./pkg/n8p -run '^$' -bench "$N8P_BENCH" -benchmem -benchtime "$N8P_BENCH_TIME" \
+          -outputdir "$profile_dir" -cpuprofile cpu.pprof -memprofile heap.pprof -o "$profile_dir/n8p.test"
+
+  ci:
+    desc: Check formatting, run go vet, and run tests
+    deps: [fmt-check, vet, test]
